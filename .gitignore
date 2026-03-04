@@ -10,3 +10,6 @@
 /simulated_measurements/
 /pruned_output/
 /inference_output/
+*checkpoints*/
+*results*/
+*pruned*/

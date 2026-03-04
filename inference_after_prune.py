@@ -37,6 +37,7 @@ from pathlib import Path
 
 from model import Generator
 from utils import Mish
+from losses import compute_psnr, SSIM
 
 
 def parse_args():
@@ -47,15 +48,17 @@ def parse_args():
     parser.add_argument('--model_path', default='assets/spi_pruned.pth.gz',type=str,
                         help='Path to pruned model checkpoint')
     parser.add_argument('--patterns_path', type=str, default=None,
-                        help='Path to patterns file (optional, will look in same dir as model)')
+                        help='Path to patterns file (.npy)')
+    parser.add_argument('--use_checkpoint_patterns', action='store_true',
+                        help='Prefer pattern.npy / patterns.npy from model/checkpoint directory')
     
     # Input options (mutually exclusive)
-    #input_group = parser.add_mutually_exclusive_group(required=True)
-    parser.add_argument('--measurement_file',default='assets/measurements_2.npy', type=str,
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument('--measurement_file', default=None, type=str,
                             help='Path to 1D measurement data (.npy)')
-    parser.add_argument('--image_path', type=str,
-                            help='Path to input image (will simulate measurement)')
-    parser.add_argument('--image_dir', type=str,
+    input_group.add_argument('--image_path', type=str,
+                            help='Path to input image or image directory (will simulate measurement)')
+    input_group.add_argument('--image_dir', type=str,
                             help='Directory of images for batch processing')
     
     # Output
@@ -63,6 +66,8 @@ def parse_args():
                         help='Directory to save outputs')
     parser.add_argument('--save_numpy', action='store_true',
                         help='Also save reconstruction as numpy array')
+    parser.add_argument('--num_samples', type=int, default=10,
+                        help='Number of samples to visualize in a stitched comparison figure')
     
     # Inference options
     parser.add_argument('--noise_std', type=float, default=0.05,
@@ -89,7 +94,14 @@ class PrunedGeneratorInference:
     Optimized for deployment with minimal dependencies.
     """
     
-    def __init__(self, model_path, patterns_path=None, device='auto'):
+    def __init__(
+        self,
+        model_path,
+        patterns_path=None,
+        use_checkpoint_patterns=False,
+        load_patterns=True,
+        device='auto'
+    ):
         """
         Initialize inference engine.
         
@@ -109,8 +121,9 @@ class PrunedGeneratorInference:
         # Load model
         self._load_model(model_path)
         
-        # Load patterns
-        self._load_patterns(model_path, patterns_path)
+        self.patterns = None
+        if load_patterns:
+            self._load_patterns(model_path, patterns_path, use_checkpoint_patterns)
         
         print(f"PrunedGeneratorInference initialized:")
         print(f"  Image size: {self.img_size}x{self.img_size}")
@@ -182,16 +195,44 @@ class PrunedGeneratorInference:
         # Store prune info if available
         self.prune_info = checkpoint.get('prune_info', {}) if isinstance(checkpoint, dict) else {}
     
-    def _load_patterns(self, model_path, patterns_path):
+    def _resolve_patterns_path(self, model_path, patterns_path, use_checkpoint_patterns):
+        """Resolve path to sampling matrix file."""
+        if patterns_path:
+            return patterns_path
+
+        model_dir = os.path.dirname(model_path) or '.'
+        candidates = []
+        if use_checkpoint_patterns:
+            candidates.extend([
+                os.path.join(model_dir, 'pattern.npy'),
+                os.path.join(model_dir, 'patterns.npy'),
+            ])
+        else:
+            candidates.extend([
+                os.path.join(model_dir, 'patterns.npy'),
+                os.path.join(model_dir, 'pattern.npy'),
+            ])
+
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return None
+
+    def _load_patterns(self, model_path, patterns_path, use_checkpoint_patterns=False):
         """Load measurement patterns."""
-        # Try to find patterns
-        if patterns_path is None:
-            # Look in same directory as model
-            model_dir = os.path.dirname(model_path)
-            patterns_path = os.path.join(model_dir, 'patterns.npy')
-        
-        if os.path.exists(patterns_path):
+        resolved_path = self._resolve_patterns_path(
+            model_path, patterns_path, use_checkpoint_patterns
+        )
+
+        if resolved_path is not None:
+            patterns_path = resolved_path
             patterns = np.load(patterns_path)
+            expected_shape = (self.n_measurements, self.n_pixels)
+            if patterns.shape != expected_shape:
+                raise ValueError(
+                    f"Pattern shape mismatch. Expected {expected_shape}, got {patterns.shape} "
+                    f"from {patterns_path}"
+                )
             self.patterns = torch.from_numpy(patterns).float().to(self.device)
             print(f"Loaded patterns from: {patterns_path}")
             print(f"  Shape: {self.patterns.shape}")
@@ -214,6 +255,9 @@ class PrunedGeneratorInference:
         Returns:
             Measurements tensor of shape (B, m)
         """
+        if self.patterns is None:
+            raise RuntimeError("Patterns are not loaded. Please provide --patterns_path or enable pattern loading.")
+
         # Handle different input shapes
         if image.dim() == 2:
             image = image.unsqueeze(0).unsqueeze(0)
@@ -247,6 +291,12 @@ class PrunedGeneratorInference:
         """
         if measurements.dim() == 1:
             measurements = measurements.unsqueeze(0)
+
+        if measurements.shape[1] != self.n_measurements:
+            raise ValueError(
+                f"Measurement length mismatch. Model expects {self.n_measurements}, "
+                f"got {measurements.shape[1]}"
+            )
         
         measurements = measurements.to(self.device)
         reconstructed = self.generator(measurements)
@@ -385,7 +435,6 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
     measurements_np = measurements.squeeze().cpu().numpy()
     
     # Compute metrics
-    from losses import compute_psnr, SSIM
     psnr = compute_psnr(reconstructed, image.to(inference_engine.device))
     ssim_fn = SSIM().to(inference_engine.device)
     ssim = ssim_fn(reconstructed, image.to(inference_engine.device)).item()
@@ -503,6 +552,7 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
     print(f"Found {len(image_files)} images in {image_dir}")
     
     results = []
+    comparison_samples = []
     for img_file in image_files:
         img_path = os.path.join(image_dir, img_file)
         result = process_single_image(
@@ -510,6 +560,19 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
             noise_std=noise_std, save_numpy=save_numpy
         )
         results.append(result)
+
+        # Keep a small subset for stitched visualization
+        if len(comparison_samples) < 1000:
+            img_size = inference_engine.img_size
+            image = load_image(img_path, img_size).unsqueeze(0).to(inference_engine.device)
+            with torch.no_grad():
+                reconstructed, _ = inference_engine.reconstruct_from_image(image, noise_std)
+            comparison_samples.append(
+                (
+                    image.squeeze().cpu().numpy(),
+                    reconstructed.squeeze().cpu().numpy(),
+                )
+            )
     
     # Summary
     avg_psnr = np.mean([r['psnr'] for r in results])
@@ -536,16 +599,51 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
     
     print(f"  Summary saved: {summary_path}")
 
+    # Stitched comparison figure in the same layout as inference.py:
+    # row 1 = Original, row 2 = Reconstructed
+    n_samples = min(getattr(inference_engine, 'num_samples', 10), len(comparison_samples))
+    if n_samples > 0:
+        ssim_fn = SSIM()
+        fig, axes = plt.subplots(2, n_samples, figsize=(3 * n_samples, 6))
+        if n_samples == 1:
+            axes = np.array([[axes[0]], [axes[1]]])
+
+        for i in range(n_samples):
+            original_np, recon_np = comparison_samples[i]
+            orig_t = torch.from_numpy(original_np).float().unsqueeze(0).unsqueeze(0)
+            recon_t = torch.from_numpy(recon_np).float().unsqueeze(0).unsqueeze(0)
+            psnr = compute_psnr(recon_t, orig_t)
+            ssim = ssim_fn(recon_t, orig_t).item()
+
+            axes[0, i].imshow(original_np, cmap='gray', vmin=0, vmax=1)
+            axes[0, i].set_title('Original')
+            axes[0, i].axis('off')
+
+            axes[1, i].imshow(recon_np, cmap='gray', vmin=0, vmax=1)
+            axes[1, i].set_title(f'Recon (PSNR: {psnr:.2f}, SSIM: {ssim:.3f})')
+            axes[1, i].axis('off')
+
+        plt.tight_layout()
+        stitched_path = os.path.join(output_dir, 'reconstruction_results.png')
+        plt.savefig(stitched_path, dpi=150, bbox_inches='tight')
+        plt.close()
+        print(f"  Stitched comparison saved: {stitched_path}")
+
 
 def main():
     args = parse_args()
+
+    need_patterns = args.image_path is not None or args.image_dir is not None
     
     # Create inference engine
     inference = PrunedGeneratorInference(
         model_path=args.model_path,
         patterns_path=args.patterns_path,
+        use_checkpoint_patterns=args.use_checkpoint_patterns,
+        load_patterns=need_patterns,
         device=args.device
     )
+    inference.num_samples = args.num_samples
     
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)
@@ -565,23 +663,33 @@ def main():
             args.output_dir,
             save_numpy=args.save_numpy
         )
-    # elif args.image_path:
-    #     process_single_image(
-    #         inference,
-    #         args.image_path,
-    #         args.output_dir,
-    #         noise_std=args.noise_std,
-    #         save_numpy=args.save_numpy
-    #     )
-    # elif args.image_dir:
-    #     process_image_directory(
-    #         inference,
-    #         args.image_dir,
-    #         args.output_dir,
-    #         noise_std=args.noise_std,
-    #         batch_size=args.batch_size,
-    #         save_numpy=args.save_numpy
-    #     )
+    elif args.image_path:
+        if os.path.isdir(args.image_path):
+            process_image_directory(
+                inference,
+                args.image_path,
+                args.output_dir,
+                noise_std=args.noise_std,
+                batch_size=args.batch_size,
+                save_numpy=args.save_numpy
+            )
+        else:
+            process_single_image(
+                inference,
+                args.image_path,
+                args.output_dir,
+                noise_std=args.noise_std,
+                save_numpy=args.save_numpy
+            )
+    elif args.image_dir:
+        process_image_directory(
+            inference,
+            args.image_dir,
+            args.output_dir,
+            noise_std=args.noise_std,
+            batch_size=args.batch_size,
+            save_numpy=args.save_numpy
+        )
     
     print(f"\nInference complete! Results saved to: {args.output_dir}")
 

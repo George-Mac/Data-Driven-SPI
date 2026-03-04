@@ -70,6 +70,10 @@ def parse_args():
     # Files
     parser.add_argument('--checkpoint', type=str, default='checkpoints/best_model.pth',
                         help='Path to model checkpoint')
+    parser.add_argument('--use_checkpoint_patterns', action='store_true',
+                        help='Load sampling matrix from checkpoint directory (pattern.npy / patterns.npy)')
+    parser.add_argument('--patterns_path', type=str, default=None,
+                        help='Explicit path to sampling matrix .npy (overrides --use_checkpoint_patterns)')
     parser.add_argument('--data_dir', type=str, default='cyto128',
                         help='Path to dataset directory')
     parser.add_argument('--output_dir', type=str, default='pruned_for_deploy',
@@ -122,7 +126,28 @@ class PrunedGeneratorDeployment:
         print(f"  Measurements: {n_measurements}")
         print(f"  Pattern type: {pattern_type}")
         print(f"  Generator parameters: {self._count_parameters():,}")
-    
+
+    def load_patterns_from_npy(self, patterns_path):
+        """Load sampling matrix from a .npy file."""
+        if not os.path.exists(patterns_path):
+            raise FileNotFoundError(f"Patterns file not found: {patterns_path}")
+
+        patterns = np.load(patterns_path)
+        if patterns.ndim != 2:
+            raise ValueError(f"Patterns must be 2D, got shape {patterns.shape}")
+
+        expected_shape = (self.n_measurements, self.n_pixels)
+        if patterns.shape != expected_shape:
+            raise ValueError(
+                f"Pattern shape mismatch. Expected {expected_shape}, got {patterns.shape}"
+            )
+
+        self.patterns = torch.from_numpy(patterns).float().to(self.device)
+        unique_vals = torch.unique(self.patterns).detach().cpu().numpy()
+        print(f"Loaded sampling matrix from: {patterns_path}")
+        print(f"  Shape: {self.patterns.shape}")
+        print(f"  Unique values (first 10): {unique_vals[:10]}")
+
     def _count_parameters(self, count_zeros=True):
         """Count total and non-zero parameters."""
         total = 0
@@ -795,6 +820,28 @@ def get_data_loaders(data_dir, img_size, batch_size, num_workers):
     return train_loader, val_loader
 
 
+def resolve_patterns_path(args):
+    """Resolve pattern file path according to CLI options."""
+    if args.patterns_path:
+        return args.patterns_path
+
+    if args.use_checkpoint_patterns:
+        checkpoint_dir = os.path.dirname(args.checkpoint) or '.'
+        candidates = [
+            os.path.join(checkpoint_dir, 'pattern.npy'),
+            os.path.join(checkpoint_dir, 'patterns.npy'),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        raise FileNotFoundError(
+            f"--use_checkpoint_patterns is set, but no pattern file found in {checkpoint_dir} "
+            f"(tried: pattern.npy, patterns.npy)"
+        )
+
+    return None
+
+
 def main():
     args = parse_args()
     
@@ -827,6 +874,11 @@ def main():
     
     # Load generator weights
     deployment.load_generator_weights(args.checkpoint)
+
+    # Optionally override sampling matrix from file
+    patterns_path = resolve_patterns_path(args)
+    if patterns_path is not None:
+        deployment.load_patterns_from_npy(patterns_path)
     
     # Get data loaders for fine-tuning
     train_loader, val_loader = get_data_loaders(

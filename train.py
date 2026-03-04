@@ -49,6 +49,8 @@ def parse_args():
     parser.add_argument('--pattern_type', type=str, default='hadamard',
                         choices=['hadamard', 'random'],
                         help='Pattern type: hadamard or random')
+    parser.add_argument('--learnable_patterns', action='store_true', default=False,
+                        help='Make encoder patterns learnable with STE binarization')
     
     # Discriminator
     parser.add_argument('--d_base_features', type=int, default=64,
@@ -332,7 +334,8 @@ def main():
         n_measurements=args.n_measurements,
         noise_std=args.noise_std,
         base_features=args.base_features,
-        pattern_type=args.pattern_type
+        pattern_type=args.pattern_type,
+        learnable_patterns=args.learnable_patterns
     ).to(device)
     
     discriminator = None
@@ -365,8 +368,12 @@ def main():
         d_criterion = DiscriminatorLoss(gan_mode=args.gan_mode).to(device)
     
     # Optimizers
+    if args.learnable_patterns:
+        g_params = list(generator.generator.parameters()) + list(generator.encoder.parameters())
+    else:
+        g_params = generator.generator.parameters()  # Only train generator (decoder) part
     g_optimizer = optim.Adam(
-        generator.generator.parameters(),  # Only train generator (decoder) part
+        g_params,
         lr=args.lr_g,
         betas=(args.beta1, args.beta2)
     )
@@ -486,11 +493,11 @@ def main():
         # Save latest
         torch.save(checkpoint, os.path.join(args.save_dir, 'latest_model.pth'))
         
-        # Save best (generator only for smaller file size)
+        # Save best (full model to include learnable patterns)
         if is_best:
             best_checkpoint = {
                 'epoch': epoch,
-                'generator_state_dict': generator.generator.state_dict(),  # Only generator (decoder) weights
+                'generator_state_dict': generator.state_dict(),
                 'best_psnr': best_psnr,
                 'args': vars(args)
             }
@@ -509,9 +516,9 @@ def main():
     print("Testing on test set...")
     print("="*60)
     
-    # Load best model (generator-only checkpoint)
+    # Load best model (full model checkpoint)
     best_checkpoint = torch.load(os.path.join(args.save_dir, 'best_model.pth'), map_location=device)
-    generator.generator.load_state_dict(best_checkpoint['generator_state_dict'])
+    generator.load_state_dict(best_checkpoint['generator_state_dict'])
     
     test_metrics = validate(generator, test_loader, device)
     print(f"\nTest Results:")
@@ -520,7 +527,7 @@ def main():
     print(f"  L1: {test_metrics['l1']:.4f}")
     
     # Save patterns
-    patterns = generator.get_patterns().cpu().numpy()
+    patterns = generator.get_patterns().detach().cpu().numpy()
     np.save(os.path.join(args.save_dir, 'patterns.npy'), patterns)
     print(f"\nPatterns saved to {os.path.join(args.save_dir, 'patterns.npy')}")
     

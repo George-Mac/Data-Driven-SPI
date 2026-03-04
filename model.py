@@ -13,8 +13,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 
-from utils import Mish
-
 
 def generate_hadamard_matrix(n):
     """
@@ -129,13 +127,14 @@ class FixedPatternEncoder(nn.Module):
         pattern_type: Type of patterns ('hadamard' or 'random')
         seed: Random seed for random patterns
     """
-    def __init__(self, img_size=128, n_measurements=1024, pattern_type='hadamard', seed=42):
+    def __init__(self, img_size=128, n_measurements=1024, pattern_type='hadamard', seed=42, learnable=False):
         super(FixedPatternEncoder, self).__init__()
         
         self.img_size = img_size
         self.n_pixels = img_size * img_size
         self.n_measurements = n_measurements
         self.pattern_type = pattern_type
+        self.learnable = learnable
         
         # Generate patterns
         if pattern_type == 'hadamard':
@@ -145,13 +144,19 @@ class FixedPatternEncoder(nn.Module):
         else:
             raise ValueError(f"Unknown pattern type: {pattern_type}. Use 'hadamard' or 'random'.")
         
-        # Register as buffer (not trainable, but moves with model to device)
-        self.register_buffer('patterns', torch.from_numpy(patterns))
+        patterns = torch.from_numpy(patterns).float()
+        if learnable:
+            # Initialize learnable patterns near zero so sign can flip early
+            init = torch.randn_like(patterns) * 0.01
+            self.patterns = nn.Parameter(init)
+        else:
+            # Register as buffer (not trainable, but moves with model to device)
+            self.register_buffer('patterns', patterns)
         
         print(f"FixedPatternEncoder initialized:")
         print(f"  Pattern type: {pattern_type}")
         print(f"  Shape: {self.patterns.shape}")
-        print(f"  Values: {torch.unique(self.patterns).cpu().numpy()}")
+        print(f"  Values: {torch.unique(self.patterns).detach().cpu().numpy()}")
     
     def forward(self, x):
         """
@@ -167,12 +172,37 @@ class FixedPatternEncoder(nn.Module):
         # Flatten image: (B, 1, H, W) -> (B, n)
         x_flat = x.view(batch_size, -1)
         # Compute measurements: y = E @ x, using F.linear with patterns
-        measurements = F.linear(x_flat, self.patterns)
+        if self.learnable:
+            patterns = BinarizeSTE.apply(self.patterns)
+        else:
+            patterns = self.patterns
+        measurements = F.linear(x_flat, patterns)
         return measurements
     
     def get_patterns(self):
         """Return the fixed pattern matrix."""
+        if self.learnable:
+            return BinarizeSTE.apply(self.patterns)
         return self.patterns
+
+
+class BinarizeSTE(torch.autograd.Function):
+    """
+    Straight-through estimator for binary patterns.
+    Forward: sign
+    Backward: pass-through gradient (optionally clipped).
+    """
+    @staticmethod
+    def forward(ctx, w):
+        ctx.save_for_backward(w)
+        return w.sign()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (w,) = ctx.saved_tensors
+        grad = grad_output.clone()
+        grad[w.abs() > 1] = 0
+        return grad
 
 
 class DoubleConv(nn.Module):
@@ -185,10 +215,10 @@ class DoubleConv(nn.Module):
         self.double_conv = nn.Sequential(
             nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(mid_channels),
-            Mish(),
+            nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(mid_channels, out_channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(out_channels),
-            Mish()
+            nn.LeakyReLU(0.2, inplace=True)
         )
     
     def forward(self, x):
@@ -293,7 +323,7 @@ class Generator(nn.Module):
     
     Architecture:
     1. Standardization: Instance Normalization (no affine parameters)
-    2. Initial Mapping: Linear + BatchNorm + Mish
+    2. Initial Mapping: Linear + BatchNorm + LeakyReLU
     3. Reshape to image
     4. Refinement: U-Net
     
@@ -317,7 +347,7 @@ class Generator(nn.Module):
         self.initial_mapping = nn.Sequential(
             nn.Linear(n_measurements, n_pixels),
             nn.BatchNorm1d(n_pixels),
-            Mish()
+            nn.LeakyReLU(0.2, inplace=True)
         )
         
         # Refinement Network: U-Net
@@ -430,7 +460,7 @@ class SPIModel(nn.Module):
         seed: Random seed for random patterns
     """
     def __init__(self, img_size=128, n_measurements=1024, noise_std=0.05, 
-                 base_features=64, pattern_type='hadamard', seed=42):
+                 base_features=64, pattern_type='hadamard', seed=42, learnable_patterns=False):
         super(SPIModel, self).__init__()
         
         self.img_size = img_size
@@ -439,12 +469,13 @@ class SPIModel(nn.Module):
         self.noise_std = noise_std
         self.pattern_type = pattern_type
         
-        # Fixed Pattern Encoder (not trainable)
+        # Pattern Encoder (optionally learnable)
         self.encoder = FixedPatternEncoder(
             img_size=img_size,
             n_measurements=n_measurements,
             pattern_type=pattern_type,
-            seed=seed
+            seed=seed,
+            learnable=learnable_patterns
         )
         
         # Generator (Decoder) - trainable
@@ -522,7 +553,8 @@ class SPIModel(nn.Module):
 
 
 def create_spi_model(img_size=128, n_measurements=1024, noise_std=0.05, 
-                     base_features=64, pattern_type='hadamard', seed=42):
+                     base_features=64, pattern_type='hadamard', seed=42,
+                     learnable_patterns=False):
     """
     Create SPI model with specified configuration.
     
@@ -533,6 +565,7 @@ def create_spi_model(img_size=128, n_measurements=1024, noise_std=0.05,
         base_features: Base features for U-Net decoder
         pattern_type: 'hadamard' or 'random'
         seed: Random seed for random patterns
+        learnable_patterns: Whether encoder patterns are learnable (STE binarized)
     
     Returns:
         SPIModel instance
@@ -546,7 +579,8 @@ def create_spi_model(img_size=128, n_measurements=1024, noise_std=0.05,
         noise_std=noise_std,
         base_features=base_features,
         pattern_type=pattern_type,
-        seed=seed
+        seed=seed,
+        learnable_patterns=learnable_patterns
     )
     
     print(f"Created SPI model:")
@@ -589,7 +623,7 @@ if __name__ == "__main__":
     
     # Test parameters
     img_size = 128
-    batch_size = 4
+    batch_size = 8
     n_measurements = 1024
     noise_std = 0.05
     
