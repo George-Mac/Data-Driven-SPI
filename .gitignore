@@ -13,4 +13,4 @@
 *checkpoints*/
 *results*/
 *pruned*/
-assets/best_model.pth
+/assets/best_model.pth
