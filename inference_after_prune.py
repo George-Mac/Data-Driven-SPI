@@ -47,6 +47,8 @@ def parse_args():
     # Model
     parser.add_argument('--model_path', default='assets/spi_pruned.pth.gz',type=str,
                         help='Path to pruned model checkpoint')
+    parser.add_argument('--before_model_path', type=str, default=None,
+                        help='Optional path to pre-pruning model checkpoint for side-by-side comparison')
     parser.add_argument('--patterns_path', type=str, default=None,
                         help='Path to patterns file (.npy)')
     parser.add_argument('--use_checkpoint_patterns', action='store_true',
@@ -159,17 +161,29 @@ class PrunedGeneratorInference:
                 self.img_size = config['img_size']
                 self.base_features = config['base_features']
             else:
-                # Default config
-                self.n_measurements = 1024
-                self.img_size = 128
+                # Fall back to training args if available
+                saved_args = checkpoint.get('args', {}) if isinstance(checkpoint, dict) else {}
+                self.n_measurements = saved_args.get('n_measurements', None)
+                self.img_size = saved_args.get('img_size', 128)
+                self.base_features = saved_args.get('base_features', 64)
                 self.n_pixels = self.img_size * self.img_size
-                self.base_features = 64
             
             # Load weights
             if 'generator_state_dict' in checkpoint:
                 state_dict = checkpoint['generator_state_dict']
             else:
                 state_dict = checkpoint
+
+            # Infer n_measurements from weights when config/args are missing.
+            if self.n_measurements is None:
+                if 'initial_mapping.0.weight' in state_dict:
+                    # Old generator with Linear
+                    self.n_measurements = int(state_dict['initial_mapping.0.weight'].shape[1])
+                elif 'initial_mapping.weight' in state_dict:
+                    self.n_measurements = int(state_dict['initial_mapping.weight'].shape[1])
+                else:
+                    # Final fallback (legacy default)
+                    self.n_measurements = 1024
         
         # Create generator
         self.generator = Generator(
@@ -178,8 +192,24 @@ class PrunedGeneratorInference:
             img_size=self.img_size,
             base_features=self.base_features
         ).to(self.device)
-        
-        self.generator.load_state_dict(state_dict, strict=False)
+
+        # Normalize checkpoint keys to generator-only format.
+        # Handles:
+        # 1) pure generator keys: "unet.inc..."
+        # 2) full SPIModel keys: "generator.unet.inc..." / "encoder...."
+        normalized_state_dict = {}
+        has_generator_prefix = any(k.startswith('generator.') for k in state_dict.keys())
+        if has_generator_prefix:
+            for key, value in state_dict.items():
+                if key.startswith('generator.'):
+                    normalized_state_dict[key[len('generator.'):]] = value
+        else:
+            # Keep keys that can belong to generator directly
+            for key, value in state_dict.items():
+                if not key.startswith('encoder.') and not key.startswith('discriminator.'):
+                    normalized_state_dict[key] = value
+
+        load_result = self.generator.load_state_dict(normalized_state_dict, strict=False)
         self.generator.eval()
         
         # Count parameters
@@ -191,6 +221,9 @@ class PrunedGeneratorInference:
         print(f"  Total parameters: {total_params:,}")
         print(f"  Non-zero parameters: {nonzero_params:,}")
         print(f"  Sparsity: {sparsity:.2%}")
+        print(f"  Loaded generator params: {len(normalized_state_dict)} tensors")
+        print(f"  Missing keys: {len(load_result.missing_keys)}")
+        print(f"  Unexpected keys: {len(load_result.unexpected_keys)}")
         
         # Store prune info if available
         self.prune_info = checkpoint.get('prune_info', {}) if isinstance(checkpoint, dict) else {}
@@ -418,7 +451,14 @@ def load_image(image_path, img_size):
     return img_tensor
 
 
-def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0, save_numpy=False):
+def process_single_image(
+    inference_engine,
+    image_path,
+    output_dir,
+    noise_std=0.0,
+    save_numpy=False,
+    before_inference_engine=None
+):
     """Process a single image."""
     img_size = inference_engine.img_size
     
@@ -426,18 +466,33 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
     image = load_image(image_path, img_size)
     image = image.unsqueeze(0)  # (1, 1, H, W)
     
-    # Reconstruct
+    # Reconstruct (after pruning)
     reconstructed, measurements = inference_engine.reconstruct_from_image(image, noise_std)
+    reconstructed_before = None
+    if before_inference_engine is not None:
+        if before_inference_engine.n_measurements == measurements.shape[1]:
+            reconstructed_before = before_inference_engine.reconstruct(measurements)
+        else:
+            # Fallback: simulate measurements with before-model configuration.
+            reconstructed_before, _ = before_inference_engine.reconstruct_from_image(image, noise_std)
     
     # Convert to numpy
     original_np = image.squeeze().numpy()
     reconstructed_np = reconstructed.squeeze().cpu().numpy()
+    reconstructed_before_np = None
+    if reconstructed_before is not None:
+        reconstructed_before_np = reconstructed_before.squeeze().cpu().numpy()
     measurements_np = measurements.squeeze().cpu().numpy()
     
     # Compute metrics
     psnr = compute_psnr(reconstructed, image.to(inference_engine.device))
     ssim_fn = SSIM().to(inference_engine.device)
     ssim = ssim_fn(reconstructed, image.to(inference_engine.device)).item()
+    psnr_before = None
+    ssim_before = None
+    if reconstructed_before is not None:
+        psnr_before = compute_psnr(reconstructed_before, image.to(inference_engine.device))
+        ssim_before = ssim_fn(reconstructed_before, image.to(inference_engine.device)).item()
     
     # Save results
     os.makedirs(output_dir, exist_ok=True)
@@ -447,6 +502,12 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
     recon_path = os.path.join(output_dir, f'{base_name}_reconstructed.png')
     recon_uint8 = (np.clip(reconstructed_np, 0, 1) * 255).astype(np.uint8)
     Image.fromarray(recon_uint8).save(recon_path)
+    if reconstructed_before_np is not None:
+        recon_before_path = os.path.join(output_dir, f'{base_name}_before_prune.png')
+        recon_before_uint8 = (np.clip(reconstructed_before_np, 0, 1) * 255).astype(np.uint8)
+        Image.fromarray(recon_before_uint8).save(recon_before_path)
+    else:
+        recon_before_path = None
     
     # Save numpy if requested
     if save_numpy:
@@ -454,7 +515,8 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
         np.save(os.path.join(output_dir, f'{base_name}_measurements.npy'), measurements_np)
     
     # Create visualization
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    n_cols = 4 if reconstructed_before_np is not None else 3
+    fig, axes = plt.subplots(1, n_cols, figsize=(5 * n_cols, 5))
     
     axes[0].imshow(original_np, cmap='gray', vmin=0, vmax=1)
     axes[0].set_title('Original')
@@ -466,9 +528,18 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
     axes[1].set_ylabel('Value')
     axes[1].grid(True, alpha=0.3)
     
-    axes[2].imshow(reconstructed_np, cmap='gray', vmin=0, vmax=1)
-    axes[2].set_title(f'Reconstructed\nPSNR: {psnr:.2f} dB, SSIM: {ssim:.4f}')
-    axes[2].axis('off')
+    if reconstructed_before_np is not None:
+        axes[2].imshow(reconstructed_before_np, cmap='gray', vmin=0, vmax=1)
+        axes[2].set_title(f'Before Prune\nPSNR: {psnr_before:.2f} dB, SSIM: {ssim_before:.4f}')
+        axes[2].axis('off')
+
+        axes[3].imshow(reconstructed_np, cmap='gray', vmin=0, vmax=1)
+        axes[3].set_title(f'After Prune\nPSNR: {psnr:.2f} dB, SSIM: {ssim:.4f}')
+        axes[3].axis('off')
+    else:
+        axes[2].imshow(reconstructed_np, cmap='gray', vmin=0, vmax=1)
+        axes[2].set_title(f'Reconstructed\nPSNR: {psnr:.2f} dB, SSIM: {ssim:.4f}')
+        axes[2].axis('off')
     
     plt.tight_layout()
     viz_path = os.path.join(output_dir, f'{base_name}_comparison.png')
@@ -476,14 +547,32 @@ def process_single_image(inference_engine, image_path, output_dir, noise_std=0.0
     plt.close()
     
     print(f"Processed: {image_path}")
-    print(f"  PSNR: {psnr:.2f} dB")
-    print(f"  SSIM: {ssim:.4f}")
+    if psnr_before is not None:
+        print(f"  Before Prune - PSNR: {psnr_before:.2f} dB, SSIM: {ssim_before:.4f}")
+        print(f"  After Prune  - PSNR: {psnr:.2f} dB, SSIM: {ssim:.4f}")
+    else:
+        print(f"  PSNR: {psnr:.2f} dB")
+        print(f"  SSIM: {ssim:.4f}")
     print(f"  Saved: {recon_path}")
+    if recon_before_path is not None:
+        print(f"  Saved: {recon_before_path}")
     
-    return {'psnr': psnr, 'ssim': ssim, 'path': recon_path}
+    return {
+        'psnr': psnr,
+        'ssim': ssim,
+        'psnr_before': psnr_before,
+        'ssim_before': ssim_before,
+        'path': recon_path
+    }
 
 
-def process_measurement_file(inference_engine, measurement_file, output_dir, save_numpy=False):
+def process_measurement_file(
+    inference_engine,
+    measurement_file,
+    output_dir,
+    save_numpy=False,
+    before_inference_engine=None
+):
     """Process measurements from file."""
     # Load measurements
     measurements_np = np.load(measurement_file)
@@ -496,8 +585,20 @@ def process_measurement_file(inference_engine, measurement_file, output_dir, sav
     
     # Reconstruct
     reconstructed_np = inference_engine.reconstruct_from_numpy(measurements_np)
+    reconstructed_before_np = None
+    if before_inference_engine is not None:
+        if measurements_np.shape[1] != before_inference_engine.n_measurements:
+            raise ValueError(
+                "Measurement length mismatch for before-model comparison: "
+                f"before model expects {before_inference_engine.n_measurements}, "
+                f"measurement file provides {measurements_np.shape[1]}. "
+                "Use an image input mode for auto-resimulation, or provide matching measurement files."
+            )
+        reconstructed_before_np = before_inference_engine.reconstruct_from_numpy(measurements_np)
     if reconstructed_np.ndim == 2:
         reconstructed_np = reconstructed_np[np.newaxis, :]
+    if reconstructed_before_np is not None and reconstructed_before_np.ndim == 2:
+        reconstructed_before_np = reconstructed_before_np[np.newaxis, :]
     
     # Save results
     os.makedirs(output_dir, exist_ok=True)
@@ -505,11 +606,16 @@ def process_measurement_file(inference_engine, measurement_file, output_dir, sav
     
     for i in range(reconstructed_np.shape[0]):
         recon = reconstructed_np[i]
+        recon_before = reconstructed_before_np[i] if reconstructed_before_np is not None else None
         
         # Save image
-        recon_path = os.path.join(output_dir, f'{base_name}_{i:04d}_reconstructed.png')
+        recon_path = os.path.join(output_dir, f'{base_name}_{i:04d}_after_prune.png')
         recon_uint8 = (np.clip(recon, 0, 1) * 255).astype(np.uint8)
         Image.fromarray(recon_uint8).save(recon_path)
+        if recon_before is not None:
+            recon_before_path = os.path.join(output_dir, f'{base_name}_{i:04d}_before_prune.png')
+            recon_before_uint8 = (np.clip(recon_before, 0, 1) * 255).astype(np.uint8)
+            Image.fromarray(recon_before_uint8).save(recon_before_path)
         
         if save_numpy:
             np.save(os.path.join(output_dir, f'{base_name}_{i:04d}_reconstructed.npy'), recon)
@@ -518,14 +624,25 @@ def process_measurement_file(inference_engine, measurement_file, output_dir, sav
     
     # Visualization for first few
     n_show = min(4, reconstructed_np.shape[0])
-    fig, axes = plt.subplots(1, n_show, figsize=(4*n_show, 4))
-    if n_show == 1:
-        axes = [axes]
-    
-    for i in range(n_show):
-        axes[i].imshow(reconstructed_np[i], cmap='gray', vmin=0, vmax=1)
-        axes[i].set_title(f'Sample {i+1}')
-        axes[i].axis('off')
+    if reconstructed_before_np is not None:
+        fig, axes = plt.subplots(2, n_show, figsize=(4 * n_show, 8))
+        if n_show == 1:
+            axes = np.array([[axes[0]], [axes[1]]])
+        for i in range(n_show):
+            axes[0, i].imshow(reconstructed_before_np[i], cmap='gray', vmin=0, vmax=1)
+            axes[0, i].set_title(f'Sample {i+1} Before')
+            axes[0, i].axis('off')
+            axes[1, i].imshow(reconstructed_np[i], cmap='gray', vmin=0, vmax=1)
+            axes[1, i].set_title(f'Sample {i+1} After')
+            axes[1, i].axis('off')
+    else:
+        fig, axes = plt.subplots(1, n_show, figsize=(4 * n_show, 4))
+        if n_show == 1:
+            axes = [axes]
+        for i in range(n_show):
+            axes[i].imshow(reconstructed_np[i], cmap='gray', vmin=0, vmax=1)
+            axes[i].set_title(f'Sample {i+1}')
+            axes[i].axis('off')
     
     plt.tight_layout()
     viz_path = os.path.join(output_dir, f'{base_name}_reconstructions.png')
@@ -536,7 +653,8 @@ def process_measurement_file(inference_engine, measurement_file, output_dir, sav
 
 
 def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0.0, 
-                           batch_size=1, save_numpy=False):
+                           batch_size=1, save_numpy=False, num_samples=None,
+                           before_inference_engine=None):
     """Process all images in a directory."""
     # Get image files
     image_extensions = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'}
@@ -549,7 +667,13 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
         print(f"No images found in {image_dir}")
         return
     
-    print(f"Found {len(image_files)} images in {image_dir}")
+    image_files = sorted(image_files)
+    total_found = len(image_files)
+    if num_samples is not None and num_samples > 0:
+        image_files = image_files[:num_samples]
+        print(f"Found {total_found} images in {image_dir}, processing first {len(image_files)}")
+    else:
+        print(f"Found {len(image_files)} images in {image_dir}")
     
     results = []
     comparison_samples = []
@@ -557,7 +681,8 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
         img_path = os.path.join(image_dir, img_file)
         result = process_single_image(
             inference_engine, img_path, output_dir, 
-            noise_std=noise_std, save_numpy=save_numpy
+            noise_std=noise_std, save_numpy=save_numpy,
+            before_inference_engine=before_inference_engine
         )
         results.append(result)
 
@@ -566,10 +691,17 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
             img_size = inference_engine.img_size
             image = load_image(img_path, img_size).unsqueeze(0).to(inference_engine.device)
             with torch.no_grad():
-                reconstructed, _ = inference_engine.reconstruct_from_image(image, noise_std)
+                reconstructed, measurements = inference_engine.reconstruct_from_image(image, noise_std)
+                reconstructed_before = None
+                if before_inference_engine is not None:
+                    if before_inference_engine.n_measurements == measurements.shape[1]:
+                        reconstructed_before = before_inference_engine.reconstruct(measurements)
+                    else:
+                        reconstructed_before, _ = before_inference_engine.reconstruct_from_image(image, noise_std)
             comparison_samples.append(
                 (
                     image.squeeze().cpu().numpy(),
+                    reconstructed_before.squeeze().cpu().numpy() if reconstructed_before is not None else None,
                     reconstructed.squeeze().cpu().numpy(),
                 )
             )
@@ -577,13 +709,24 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
     # Summary
     avg_psnr = np.mean([r['psnr'] for r in results])
     avg_ssim = np.mean([r['ssim'] for r in results])
+    avg_psnr_before = None
+    avg_ssim_before = None
+    before_psnr_vals = [r['psnr_before'] for r in results if r['psnr_before'] is not None]
+    before_ssim_vals = [r['ssim_before'] for r in results if r['ssim_before'] is not None]
+    if before_psnr_vals:
+        avg_psnr_before = np.mean(before_psnr_vals)
+        avg_ssim_before = np.mean(before_ssim_vals)
     
     print(f"\n{'='*60}")
     print(f"Batch Processing Complete")
     print(f"{'='*60}")
     print(f"  Images processed: {len(results)}")
-    print(f"  Average PSNR: {avg_psnr:.2f} dB")
-    print(f"  Average SSIM: {avg_ssim:.4f}")
+    if avg_psnr_before is not None:
+        print(f"  Before Prune - Average PSNR: {avg_psnr_before:.2f} dB, SSIM: {avg_ssim_before:.4f}")
+        print(f"  After Prune  - Average PSNR: {avg_psnr:.2f} dB, SSIM: {avg_ssim:.4f}")
+    else:
+        print(f"  Average PSNR: {avg_psnr:.2f} dB")
+        print(f"  Average SSIM: {avg_ssim:.4f}")
     
     # Save summary
     summary_path = os.path.join(output_dir, 'summary.txt')
@@ -591,36 +734,66 @@ def process_image_directory(inference_engine, image_dir, output_dir, noise_std=0
         f.write(f"Batch Inference Summary\n")
         f.write(f"{'='*50}\n\n")
         f.write(f"Images processed: {len(results)}\n")
-        f.write(f"Average PSNR: {avg_psnr:.2f} dB\n")
-        f.write(f"Average SSIM: {avg_ssim:.4f}\n\n")
+        if avg_psnr_before is not None:
+            f.write(f"Before Prune - Average PSNR: {avg_psnr_before:.2f} dB\n")
+            f.write(f"Before Prune - Average SSIM: {avg_ssim_before:.4f}\n")
+            f.write(f"After Prune  - Average PSNR: {avg_psnr:.2f} dB\n")
+            f.write(f"After Prune  - Average SSIM: {avg_ssim:.4f}\n\n")
+        else:
+            f.write(f"Average PSNR: {avg_psnr:.2f} dB\n")
+            f.write(f"Average SSIM: {avg_ssim:.4f}\n\n")
         f.write(f"Individual Results:\n")
         for r in results:
-            f.write(f"  {Path(r['path']).stem}: PSNR={r['psnr']:.2f}, SSIM={r['ssim']:.4f}\n")
+            if r['psnr_before'] is not None:
+                f.write(
+                    f"  {Path(r['path']).stem}: "
+                    f"Before(PSNR={r['psnr_before']:.2f}, SSIM={r['ssim_before']:.4f}) | "
+                    f"After(PSNR={r['psnr']:.2f}, SSIM={r['ssim']:.4f})\n"
+                )
+            else:
+                f.write(f"  {Path(r['path']).stem}: PSNR={r['psnr']:.2f}, SSIM={r['ssim']:.4f}\n")
     
     print(f"  Summary saved: {summary_path}")
 
-    # Stitched comparison figure in the same layout as inference.py:
-    # row 1 = Original, row 2 = Reconstructed
+    # Stitched comparison figure:
+    # if before model exists -> 3 rows: Original / Before / After
+    # else -> 2 rows: Original / After
     n_samples = min(getattr(inference_engine, 'num_samples', 10), len(comparison_samples))
     if n_samples > 0:
         ssim_fn = SSIM()
-        fig, axes = plt.subplots(2, n_samples, figsize=(3 * n_samples, 6))
+        has_before = comparison_samples[0][1] is not None
+        n_rows = 3 if has_before else 2
+        fig, axes = plt.subplots(n_rows, n_samples, figsize=(3 * n_samples, 3 * n_rows))
         if n_samples == 1:
-            axes = np.array([[axes[0]], [axes[1]]])
+            if n_rows == 3:
+                axes = np.array([[axes[0]], [axes[1]], [axes[2]]])
+            else:
+                axes = np.array([[axes[0]], [axes[1]]])
 
         for i in range(n_samples):
-            original_np, recon_np = comparison_samples[i]
+            original_np, recon_before_np, recon_np = comparison_samples[i]
             orig_t = torch.from_numpy(original_np).float().unsqueeze(0).unsqueeze(0)
             recon_t = torch.from_numpy(recon_np).float().unsqueeze(0).unsqueeze(0)
             psnr = compute_psnr(recon_t, orig_t)
             ssim = ssim_fn(recon_t, orig_t).item()
+            if recon_before_np is not None:
+                recon_before_t = torch.from_numpy(recon_before_np).float().unsqueeze(0).unsqueeze(0)
+                psnr_before = compute_psnr(recon_before_t, orig_t)
+                ssim_before = ssim_fn(recon_before_t, orig_t).item()
 
             axes[0, i].imshow(original_np, cmap='gray', vmin=0, vmax=1)
             axes[0, i].set_title('Original')
             axes[0, i].axis('off')
 
-            axes[1, i].imshow(recon_np, cmap='gray', vmin=0, vmax=1)
-            axes[1, i].set_title(f'Recon (PSNR: {psnr:.2f}, SSIM: {ssim:.3f})')
+            if recon_before_np is not None:
+                axes[1, i].imshow(recon_before_np, cmap='gray', vmin=0, vmax=1)
+                axes[1, i].set_title(f'Before (PSNR: {psnr_before:.2f}, SSIM: {ssim_before:.3f})')
+                axes[2, i].imshow(recon_np, cmap='gray', vmin=0, vmax=1)
+                axes[2, i].set_title(f'After (PSNR: {psnr:.2f}, SSIM: {ssim:.3f})')
+                axes[2, i].axis('off')
+            else:
+                axes[1, i].imshow(recon_np, cmap='gray', vmin=0, vmax=1)
+                axes[1, i].set_title(f'Recon (PSNR: {psnr:.2f}, SSIM: {ssim:.3f})')
             axes[1, i].axis('off')
 
         plt.tight_layout()
@@ -644,6 +817,17 @@ def main():
         device=args.device
     )
     inference.num_samples = args.num_samples
+
+    before_inference = None
+    if args.before_model_path:
+        before_inference = PrunedGeneratorInference(
+            model_path=args.before_model_path,
+            patterns_path=args.patterns_path,
+            use_checkpoint_patterns=args.use_checkpoint_patterns,
+            load_patterns=need_patterns,
+            device=args.device
+        )
+        before_inference.num_samples = args.num_samples
     
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)
@@ -661,7 +845,8 @@ def main():
             inference, 
             args.measurement_file, 
             args.output_dir,
-            save_numpy=args.save_numpy
+            save_numpy=args.save_numpy,
+            before_inference_engine=before_inference
         )
     elif args.image_path:
         if os.path.isdir(args.image_path):
@@ -671,7 +856,9 @@ def main():
                 args.output_dir,
                 noise_std=args.noise_std,
                 batch_size=args.batch_size,
-                save_numpy=args.save_numpy
+                save_numpy=args.save_numpy,
+                num_samples=args.num_samples,
+                before_inference_engine=before_inference
             )
         else:
             process_single_image(
@@ -679,7 +866,8 @@ def main():
                 args.image_path,
                 args.output_dir,
                 noise_std=args.noise_std,
-                save_numpy=args.save_numpy
+                save_numpy=args.save_numpy,
+                before_inference_engine=before_inference
             )
     elif args.image_dir:
         process_image_directory(
@@ -688,7 +876,9 @@ def main():
             args.output_dir,
             noise_std=args.noise_std,
             batch_size=args.batch_size,
-            save_numpy=args.save_numpy
+            save_numpy=args.save_numpy,
+            num_samples=args.num_samples,
+            before_inference_engine=before_inference
         )
     
     print(f"\nInference complete! Results saved to: {args.output_dir}")

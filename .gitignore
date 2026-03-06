@@ -14,3 +14,4 @@
 *results*/
 *pruned*/
 /assets/best_model.pth
+*int8_compare_output*/
